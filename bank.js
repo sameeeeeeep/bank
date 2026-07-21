@@ -1,7 +1,36 @@
 // ../../packages/protocol/dist/version.js
 var PROVIDER_GLOBAL = "claude";
 
+// ../../packages/protocol/dist/errors.js
+var BYOPErrorCode = {
+  /** User rejected the connect/consent request. (≈ 4001) */
+  USER_REJECTED: 4001,
+  /** Origin is not connected / has no grant for this method. (≈ 4100) */
+  UNAUTHORIZED: 4100,
+  /** Method exists but the origin's scope doesn't cover it (model/tool not granted). */
+  SCOPE_EXCEEDED: 4110,
+  /** A per-action write consent was denied by the user. */
+  CONSENT_DENIED: 4120,
+  /** Budget or rate limit hit (tokens/day or calls/min). */
+  BUDGET_EXCEEDED: 4290,
+  /** Unknown method. (≈ 4200) */
+  UNSUPPORTED_METHOD: 4200,
+  /** Bad params. (≈ -32602) */
+  INVALID_PARAMS: -32602,
+  /** The sidekick daemon is not installed / not reachable. The SDK maps this to its
+   *  "install the sidekick" fallback. */
+  PROVIDER_UNAVAILABLE: 4900,
+  /** Backend error (model/tool failed for a non-policy reason). */
+  BACKEND_ERROR: 4500
+};
+
 // ../../packages/sdk/dist/connect-chip.js
+function rungFromError(e) {
+  if (e?.code !== BYOPErrorCode.PROVIDER_UNAVAILABLE)
+    return null;
+  return e?.data?.reason === "unpaired" ? { kind: "unpaired" } : { kind: "unreachable" };
+}
+var CHROME_STORE_URL = "https://chromewebstore.google.com/detail/injmjolmnekmahlnackakiamjepegagb";
 var STYLE = `
 :host { all: initial; }
 * { box-sizing: border-box; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; }
@@ -46,6 +75,11 @@ var STYLE = `
   background: transparent; color: #B4BECE; font-size: 13px; font-weight: 500; cursor: pointer; }
 .menu .item:hover { background: #20262F; color: #E8EDF4; }
 .menu .foot { padding: 8px 10px 4px; font-size: 11px; font-weight: 500; color: #6E7C90; line-height: 1.4; }
+/* Setup-ladder pills (sidekick asleep / unpaired): quiet and informative, never red \u2014 nothing is
+   broken. Amber only while the daemon is unreachable; the glyph stays muted until it's reachable. */
+.dot { width: 7px; height: 7px; border-radius: 50%; background: #E8B84B; flex: none;
+  box-shadow: 0 0 8px rgba(232,184,75,.45); }
+.menu .body { padding: 8px 10px 2px; font-size: 12px; font-weight: 500; color: #B4BECE; line-height: 1.45; }
 `;
 function mountConnect(target, opts = {}) {
   const installUrl = opts.installUrl ?? "https://thelastprompt.ai/switchboard/";
@@ -64,8 +98,8 @@ function mountConnect(target, opts = {}) {
   let relay2 = null;
   let seq = 0;
   let wasConnected = false;
+  let lastProjectKey;
   let sessionDisconnected = false;
-  let upgradeAsked = false;
   const onDocClick = (e) => {
     if (menuOpen && !host.contains(e.target)) {
       menuOpen = false;
@@ -73,6 +107,20 @@ function mountConnect(target, opts = {}) {
     }
   };
   document.addEventListener("click", onDocClick);
+  const initEvent = `${PROVIDER_GLOBAL}#initialized`;
+  let lateWatching = false;
+  const onLateInit = () => {
+    lateWatching = false;
+    window.removeEventListener(initEvent, onLateInit);
+    if (!destroyed)
+      void refresh();
+  };
+  function watchForLateProvider() {
+    if (lateWatching || destroyed)
+      return;
+    lateWatching = true;
+    window.addEventListener(initEvent, onLateInit);
+  }
   function el(tag2, cls, text) {
     const n = document.createElement(tag2);
     if (cls)
@@ -87,29 +135,42 @@ function mountConnect(target, opts = {}) {
     if (destroyed || my !== seq)
       return;
     if (!(r instanceof Relay)) {
+      watchForLateProvider();
       state = { kind: "not-installed", installUrl };
       return render();
     }
     relay2 = r;
     subscribe(r);
-    let grant = sessionDisconnected ? null : await r.permissions().catch(() => null);
+    const h = await r.health();
     if (destroyed || my !== seq)
       return;
-    if (!grant) {
-      state = { kind: "disconnected", relay: r };
+    if (h && !h.reachable) {
+      state = { kind: "unreachable" };
       emitTransition(false);
       return render();
     }
-    const wanted = opts.scope?.contextKinds ?? [];
-    const granted = grant.contextKinds;
-    const covered = Array.isArray(granted) && (granted.length === 0 || wanted.every((k) => granted.includes(k)));
-    if (wanted.length && !covered && !upgradeAsked) {
-      upgradeAsked = true;
-      const upgraded = await r.connect(opts.scope).catch(() => null);
-      if (destroyed || my !== seq)
-        return;
-      if (upgraded)
-        grant = upgraded;
+    if (h && !h.paired) {
+      state = { kind: "unpaired" };
+      emitTransition(false);
+      return render();
+    }
+    let permErr = null;
+    const grant = sessionDisconnected ? null : await r.permissions().catch((e) => {
+      permErr = e;
+      return null;
+    });
+    if (destroyed || my !== seq)
+      return;
+    if (!grant) {
+      const rung = !h ? rungFromError(permErr) : null;
+      if (rung) {
+        state = rung;
+        emitTransition(false);
+        return render();
+      }
+      state = { kind: "disconnected", relay: r };
+      emitTransition(false);
+      return render();
     }
     const wantsContext = opts.context !== "none";
     const [user, project] = await Promise.all([
@@ -118,8 +179,13 @@ function mountConnect(target, opts = {}) {
     ]);
     if (destroyed || my !== seq)
       return;
+    const wasAlreadyConnected = wasConnected;
     state = { kind: "connected", relay: r, user, project };
     emitTransition(true);
+    const projKey = project ? project.id ?? project.name : null;
+    if (wasAlreadyConnected && lastProjectKey !== void 0 && projKey !== lastProjectKey)
+      opts.onProjectChange?.(project);
+    lastProjectKey = projKey;
     render();
   }
   function emitTransition(connected) {
@@ -142,6 +208,9 @@ function mountConnect(target, opts = {}) {
     r.on("disconnect", () => {
       void refresh();
     });
+    r.on("health", () => {
+      void refresh();
+    });
   }
   async function doConnect() {
     if (!relay2)
@@ -150,7 +219,19 @@ function mountConnect(target, opts = {}) {
       sessionDisconnected = false;
       await relay2.connect(opts.scope);
       await refresh();
-    } catch {
+    } catch (e) {
+      const err = e;
+      if (err?.code !== BYOPErrorCode.PROVIDER_UNAVAILABLE)
+        return;
+      await refresh();
+      if (state.kind === "disconnected") {
+        const rung = rungFromError(err);
+        if (rung) {
+          state = rung;
+          emitTransition(false);
+          render();
+        }
+      }
     }
   }
   async function doPick() {
@@ -158,8 +239,7 @@ function mountConnect(target, opts = {}) {
       return;
     menuOpen = false;
     render();
-    const project = await relay2.context.pick().catch(() => null);
-    opts.onProjectChange?.(project);
+    await relay2.context.pick().catch(() => null);
     await refresh();
   }
   async function doDisconnect() {
@@ -178,10 +258,91 @@ function mountConnect(target, opts = {}) {
     if (state.kind === "booting")
       return;
     if (state.kind === "not-installed") {
+      const url = state.installUrl;
+      const wrap2 = el("div", "wrap");
       const b = el("button", "btn get");
       b.append(el("span", "glyph"), el("span", void 0, "Get Switchboard"), el("span", "arr", "\u2197"));
-      b.onclick = () => window.open(state.kind === "not-installed" ? state.installUrl : installUrl, "_blank", "noopener");
-      mount.append(b);
+      b.onclick = (e) => {
+        e.stopPropagation();
+        menuOpen = !menuOpen;
+        render();
+      };
+      wrap2.append(b);
+      if (menuOpen) {
+        const menu = el("div", "menu");
+        const store = el("button", "item", "Add to Chrome \u2197");
+        store.onclick = () => {
+          menuOpen = false;
+          render();
+          window.open(CHROME_STORE_URL, "_blank", "noopener");
+        };
+        const guide = el("button", "item", "Full setup guide \u2197");
+        guide.onclick = () => {
+          menuOpen = false;
+          render();
+          window.open(url, "_blank", "noopener");
+        };
+        menu.append(store, guide);
+        wrap2.append(menu);
+      }
+      mount.append(wrap2);
+      return;
+    }
+    if (state.kind === "unreachable") {
+      const wrap2 = el("div", "wrap");
+      const b = el("button", "btn get");
+      b.append(el("span", "glyph"), el("span", void 0, "Your sidekick is asleep"), el("span", "dot"), el("span", "caret", "\u25BE"));
+      b.onclick = (e) => {
+        e.stopPropagation();
+        menuOpen = !menuOpen;
+        render();
+      };
+      wrap2.append(b);
+      if (menuOpen) {
+        const menu = el("div", "menu");
+        menu.append(el("div", "body", "Open the Relay menubar app to wake it."));
+        const retry = el("button", "item", "Retry");
+        retry.onclick = () => {
+          menuOpen = false;
+          render();
+          void refresh();
+        };
+        menu.append(retry, el("div", "sep"));
+        const setup = el("button", "item", "New here? Full setup \u2197");
+        setup.onclick = () => {
+          menuOpen = false;
+          render();
+          window.open(installUrl, "_blank", "noopener");
+        };
+        menu.append(setup);
+        wrap2.append(menu);
+      }
+      mount.append(wrap2);
+      return;
+    }
+    if (state.kind === "unpaired") {
+      const wrap2 = el("div", "wrap");
+      const b = el("button", "btn connect");
+      b.append(el("span", "glyph"), el("span", void 0, "Almost there \u2014 pair in the side panel"), el("span", "caret", "\u25BE"));
+      b.onclick = (e) => {
+        e.stopPropagation();
+        menuOpen = !menuOpen;
+        render();
+      };
+      wrap2.append(b);
+      if (menuOpen) {
+        const menu = el("div", "menu");
+        menu.append(el("div", "body", "Click the Switchboard icon in your Chrome toolbar and paste your pairing token."));
+        const retry = el("button", "item", "Retry");
+        retry.onclick = () => {
+          menuOpen = false;
+          render();
+          void refresh();
+        };
+        menu.append(retry);
+        wrap2.append(menu);
+      }
+      mount.append(wrap2);
       return;
     }
     if (state.kind === "disconnected") {
@@ -241,6 +402,7 @@ function mountConnect(target, opts = {}) {
     destroy: () => {
       destroyed = true;
       document.removeEventListener("click", onDocClick);
+      window.removeEventListener(initEvent, onLateInit);
       host.remove();
     }
   };
@@ -268,6 +430,17 @@ var Relay = class {
   }
   permissions() {
     return this.provider.request({ method: "claude_permissions" });
+  }
+  /** The setup-ladder snapshot (reachable/paired/connected), answered by the EXTENSION from its
+   *  own state — never the daemon — so it resolves fast (<1s) in every degraded state, including
+   *  the ones where every other method would hang. Resolves null when the extension is too old to
+   *  know `claude_health` (or its worker is unreachable): callers MUST treat null as "unknown"
+   *  and fall back to probing permissions() exactly as before — that skew guard is load-bearing
+   *  while store users run an older extension against newer app bundles. */
+  health() {
+    const answer = this.provider.request({ method: "claude_health" }).catch(() => null);
+    const timer = new Promise((resolve) => setTimeout(() => resolve(null), 1500));
+    return Promise.race([answer, timer]);
   }
   /** The paired user's public identity (name/avatar), or null if unavailable. Convenience over
    *  capabilities().user — what the connect chip greets with ("Hi Sameep"). */
@@ -406,6 +579,7 @@ var relay = null;
 var notInstalled = false;
 var notes = [];
 var contexts = [];
+var identityName = "";
 var filterLink = null;
 var asking = false;
 var askSeq = 0;
@@ -413,7 +587,14 @@ var syncing = false;
 var syncSeq = 0;
 var showDone = false;
 var selectedList = "Inbox";
+var sampleActive = false;
+var expandedNotes = /* @__PURE__ */ new Set();
+var editingKey = null;
 var TASKS_KEY = "tasks.md";
+var BRIEF_KEY = "brief.json";
+var ASK_LAST_KEY = "ask-last.json";
+var SYNC_STAMP_KEY = "sync-stamp";
+var today = () => (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
 var SYNC_KEY = "n-synced-todos.md";
 var SYNC_TITLE = "Synced to-dos";
 var PREFIX_CACHE = "bank:channel-prefixes";
@@ -431,6 +612,9 @@ var SAMPLE_NOTES = [
 ];
 var SAMPLE_PROJECTS = [
   { key: "project-switchboard.md", body: "# Switchboard\n\n> BYO-Claude broker \u2014 MetaMask, but for AI. A local sidekick brokers your model + MCP tools to any website through window.claude, under per-origin, out-of-band consent.\n\n- **status:** MIT\n- **stack:** TypeScript, esbuild, MCP\n- **repo:** https://github.com/sameeeeeeep/switchboard\n\n## Roadmap\n- Daemon (packages/sidekick): gated agentic loop via the Agent SDK\n- MCP + connectors: auto-imports the user's existing ~/.claude.json servers\n- Extension (MV3): injects window.claude into every page\n- claude.context primitive: the shared, cross-app CONTEXT layer\n- Projects (scoping unit) + consumer side panel\n\n## Docs\n- Vision Spec \u2014 docs/VISION.md\n- Building a Wrapp \u2014 docs/BUILDING-A-WRAPP.md\n- Context Kinds \u2014 docs/CONTEXT-KINDS.md\n- Security & Bindings \u2014 docs/SECURITY-AND-BINDINGS.md\n\n## Packages\n- protocol\n- sdk\n- sidekick\n- extension\n- bank-mcp\n- menubar\n\n## Wrapps\n- brandbrain\n- bank\n- imagegen\n- persona\n- adforge\n- adpulse\n- studio\n- aplus\n" }
+];
+var SAMPLE_BRANDS = [
+  { key: "brand-nailinit.md", body: "# nailinit\n\n> india's #1 press-ons, stick-ons, and express nail care brand \u2014 salon-quality nails in minutes.\n\n- **site:** https://nailin.it\n- **catalogue:** 32 products \xB7 INR 59\u2013INR 999\n- **category:** Press-On Nails\n- **platform:** shopify\n- **instagram:** https://instagram.com/nailinittt\n\n## Palette\n- `#c4301c` \u2014 --color-primary _(css-var)_\n- `#072835` \u2014 --color-button _(css-var)_\n- `#fc3f75` \u2014 --color-primary _(css-var)_\n- `#e7e1f5` \u2014 --color-secondary-button _(css-var)_\n- `#ffe093` \u2014 --color-button _(css-var)_\n\n## Products\n- Berry Bomb \u2014 INR 449\n- Moonchild Stick On Nails \u2014 INR 449\n- Gold Drip \u2014 INR 599\n- Cosmic Crush \u2014 INR 449\n- Watermelon Sugar \u2014 INR 449\n- Clean Girl \u2014 INR 449\n" }
 ];
 function parseNote(key, body) {
   const lines = String(body || "").split("\n");
@@ -465,26 +649,36 @@ mountConnect($("chip-dock"), {
   installUrl: INSTALL_URL,
   onConnect: (r) => {
     relay = r;
-    void boot();
+    enterVault();
   },
   onDisconnect: () => {
     relay = null;
+    recommendedText = "";
+    $("brief-sec").hidden = true;
     reflect();
+    renderAll();
   }
 });
-(async () => {
-  const r = await whenRelayReady(2e3, { installUrl: INSTALL_URL });
-  if (r && "connect" in r) {
-    const grant = await r.permissions().catch(() => null);
-    if (grant) {
-      relay = r;
-      void boot();
-      return;
+var entered = false;
+function enterVault() {
+  if (!entered) {
+    entered = true;
+    sampleActive = false;
+    notes = [];
+    contexts = [];
+    for (const id of ["board", "notes"]) {
+      const b = $(id);
+      b.textContent = "";
+      b.append(chipEl("opening your vault\u2026", "shelf-empty"));
     }
-  } else if (r && r.installed === false) notInstalled = true;
-  renderSample();
-  reflect();
-})();
+    $("projects").textContent = "";
+    $("shelf").textContent = "";
+    $("tasks-count").textContent = "opening\u2026";
+    $("brain-note").textContent = "opening\u2026";
+    $("projects-note").textContent = "";
+  }
+  void boot();
+}
 var lastBoot = 0;
 async function bootThrottled() {
   if (!relay || Date.now() - lastBoot < 2500) return;
@@ -502,31 +696,67 @@ function subscribeLive() {
   } catch {
   }
 }
-async function boot() {
+var bootP = null;
+function boot() {
+  if (bootP) return bootP;
+  bootP = doBoot().finally(() => {
+    bootP = null;
+  });
+  return bootP;
+}
+async function doBoot() {
   lastBoot = Date.now();
   subscribeLive();
+  if (!relay) return;
   try {
-    const [metas, keys, info] = await Promise.all([
+    const [metas, keys, info, who] = await Promise.all([
       relay.context.list().catch(() => []),
-      relay.storage.list().catch(() => []),
-      relay.storage.info().catch(() => null)
+      relay.storage.list(),
+      // the core read — if THIS fails it must surface as the error+retry state, not an "empty vault"
+      relay.storage.info().catch(() => null),
+      relay.identity().catch(() => null)
     ]);
     contexts = metas || [];
+    identityName = who?.name || identityName;
     const mdKeys = (keys || []).filter((k) => k.endsWith(".md"));
     const bodies = await Promise.all(mdKeys.map((k) => relay.storage.get(k).catch(() => null)));
+    sampleActive = false;
     notes = mdKeys.map((k, i) => parseNote(k, bodies[i] ?? "")).filter((n) => n.body.trim());
     wireBacklinks(notes);
     renderVault(info);
     renderAll();
+    void maybeBrief();
+    void maybeAutoSync();
+    restoreAsk();
   } catch (e) {
-    sysline("couldn't open the bank \u2014 " + String(e?.message || e).slice(0, 120));
+    renderBootError(String(e?.message || e).slice(0, 120));
   }
   reflect();
+}
+function renderBootError(msg) {
+  sysline("couldn't open the bank \u2014 " + msg);
+  const box = $("notes");
+  box.textContent = "";
+  const err = chipEl(`couldn't open your vault \u2014 ${msg} `, "shelf-empty");
+  const retry = document.createElement("button");
+  retry.className = "linklike";
+  retry.type = "button";
+  retry.textContent = "retry";
+  retry.onclick = () => {
+    sysline("");
+    void boot();
+  };
+  err.append(retry);
+  box.append(err);
+  $("brain-note").textContent = "";
 }
 function reflect() {
   const on = !!relay;
   $("bank-it").disabled = !on;
   $("ask-go").disabled = !on || asking;
+  $("ask-in").disabled = !on;
+  const br = $("brief-regen");
+  if (br) br.disabled = !on || briefBusy;
   const sg = $("sync-go");
   if (sg) {
     sg.disabled = !on || syncing;
@@ -538,7 +768,7 @@ function reflect() {
   if (ti) ti.disabled = !on;
   const tl = $("task-list");
   if (tl) tl.disabled = !on;
-  $("capture-hint").textContent = on ? "" : notInstalled ? "sample brain below \u2014 install Switchboard to start your own" : "sample brain below \u2014 connect (top right) to start your own";
+  $("capture-hint").textContent = on ? "" : sampleActive ? notInstalled ? "sample brain below \u2014 install Switchboard to start your own" : "sample brain below \u2014 connect (top right) to start your own" : "disconnected \u2014 reconnect (top right) to keep banking";
 }
 function sysline(t) {
   const e = $("sysline");
@@ -552,16 +782,44 @@ function renderVault(info) {
   $("vault-state").textContent = info?.autoAssigned ? "sandbox \u2014 bind a real folder and it becomes a portable vault" : "bound \u2014 this folder IS your vault (Obsidian opens it as-is)";
   $("vault-bind").hidden = !info?.autoAssigned;
 }
-$("vault-bind").addEventListener("click", async () => {
+$("vault-bind").addEventListener("click", () => {
   if (!relay) return;
-  const path = prompt("Folder for your brain (an existing Obsidian vault works):", DEFAULT_FOLDER);
-  if (!path) return;
-  const info = await relay.storage.bind(path.trim()).catch(() => null);
-  if (info) {
-    sysline("");
-    await boot();
-  } else sysline("bind declined or failed \u2014 the sandbox keeps working meanwhile.");
+  const row = $("vault-bindrow");
+  row.hidden = false;
+  const inp = $("vault-bind-path");
+  if (!inp.value.trim()) inp.value = DEFAULT_FOLDER;
+  inp.focus();
+  inp.select();
 });
+$("vault-bind-cancel").addEventListener("click", () => {
+  $("vault-bindrow").hidden = true;
+});
+$("vault-bind-path").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    void doBind();
+  } else if (e.key === "Escape") $("vault-bindrow").hidden = true;
+});
+$("vault-bind-go").addEventListener("click", () => void doBind());
+async function doBind() {
+  if (!relay) return;
+  const path = $("vault-bind-path").value.trim();
+  if (!path) return;
+  const go = $("vault-bind-go");
+  go.disabled = true;
+  go.textContent = "binding\u2026";
+  try {
+    const info = await relay.storage.bind(path).catch(() => null);
+    if (info) {
+      sysline("");
+      $("vault-bindrow").hidden = true;
+      await boot();
+    } else sysline("bind declined or failed \u2014 the sandbox keeps working meanwhile.");
+  } finally {
+    go.disabled = false;
+    go.textContent = "bind";
+  }
+}
 var CAPTURE_CHIPS = [
   ["note", "# Idea\n\n"],
   ["task", "# Today\n\n- [ ] "],
@@ -603,16 +861,166 @@ async function bankIt() {
   }
 }
 function renderSample() {
-  notes = [...SAMPLE_NOTES, ...SAMPLE_PROJECTS].map((s) => parseNote(s.key, s.body));
+  sampleActive = true;
+  notes = [...SAMPLE_NOTES, ...SAMPLE_PROJECTS, ...SAMPLE_BRANDS].map((s) => parseNote(s.key, s.body));
   wireBacklinks(notes);
   contexts = [];
-  renderAll(true);
+  renderAll();
 }
-function renderAll(sample = false) {
-  renderShelf(sample);
-  renderProjects(sample);
-  renderBoard(sample);
-  renderNotes(sample);
+function renderAll() {
+  renderShelf();
+  renderProjects();
+  renderBrands();
+  renderBoard();
+  renderNotes();
+}
+var briefBusy = false;
+var briefSeq = 0;
+var briefAttemptedFor = "";
+var recommendedText = "";
+function buildCorpus(cap = 24e3) {
+  let corpus = "";
+  for (const n of notes) {
+    if (corpus.length > cap) {
+      corpus += "\n[...more notes truncated]";
+      break;
+    }
+    corpus += `
+--- ${n.title} (${n.key}) ---
+${n.body}
+`;
+  }
+  return corpus;
+}
+var openTaskLines = () => {
+  const out = [];
+  for (const n of notes) for (const t of n.tasks) if (!t.done) out.push(`- ${t.text} (${t.section || n.title})`);
+  return out;
+};
+async function maybeBrief() {
+  if (!relay || sampleActive) return;
+  if (!notes.length) {
+    renderStarter();
+    return;
+  }
+  $("brief-sec").hidden = false;
+  $("starter").hidden = true;
+  $("brief-regen").hidden = false;
+  let cached = null;
+  try {
+    cached = JSON.parse(await relay.storage.get(BRIEF_KEY).catch(() => null) || "null");
+  } catch {
+  }
+  if (cached && Array.isArray(cached.brief)) {
+    renderBrief(cached);
+    $("brief-note").textContent = cached.date === today() ? "today \u2014 from your notes + open tasks" : "yesterday's \u2014 refreshing\u2026";
+    if (cached.date === today()) return;
+  }
+  if (briefAttemptedFor === today()) return;
+  briefAttemptedFor = today();
+  void generateBrief();
+}
+function renderBrief(v) {
+  const out = $("brief-out");
+  out.hidden = false;
+  out.textContent = "";
+  for (const b of (v.brief || []).slice(0, 5)) {
+    out.append(Object.assign(document.createElement("div"), { className: "briefline", textContent: String(b) }));
+  }
+  if (v.recommended) {
+    const r = document.createElement("div");
+    r.className = "briefrec";
+    r.append(Object.assign(document.createElement("span"), { className: "recbadge", textContent: "\u2605 do this first" }));
+    r.append(Object.assign(document.createElement("span"), { textContent: String(v.recommended) }));
+    out.append(r);
+  }
+  recommendedText = normText(v.recommended || "");
+  renderBoard();
+}
+async function generateBrief() {
+  if (!relay || briefBusy || sampleActive || !notes.length) return;
+  const my = ++briefSeq;
+  briefBusy = true;
+  reflect();
+  const note = $("brief-note");
+  note.textContent = "your Claude is reading the vault\u2026";
+  try {
+    const open = openTaskLines();
+    const prompt = [
+      "You are the user's chief of staff. Below are their own notes and open tasks. Write today's brief: 3-5 short, concrete bullets \u2014 what matters right now and why, drawn ONLY from this material. Then pick the ONE open task they should do first.",
+      'Reply with ONLY a JSON object \u2014 no prose, no fences: {"brief": ["bullet", ...], "recommended": "<the EXACT text of one open task from the list, or empty string if there are none>"}',
+      open.length ? "OPEN TASKS:\n" + open.join("\n") : "OPEN TASKS: (none)",
+      `NOTES:${buildCorpus(16e3) || "\n(none yet)"}`
+    ].join("\n\n");
+    let text = "";
+    for await (const d of relay.stream({ prompt })) {
+      if (my !== briefSeq) return;
+      if (d.type === "text") text += d.text;
+      else if (d.type === "error") throw new Error(d.error?.message || "stream error");
+    }
+    if (my !== briefSeq) return;
+    const m = text.replace(/```[a-z]*\n?/gi, "").match(/\{[\s\S]*\}/);
+    const v = m ? JSON.parse(m[0]) : null;
+    if (!v || !Array.isArray(v.brief) || !v.brief.length) throw new Error("your Claude answered but not with a brief");
+    const rec = { date: today(), brief: v.brief.map(String).slice(0, 5), recommended: String(v.recommended || "") };
+    renderBrief(rec);
+    note.textContent = "today \u2014 from your notes + open tasks";
+    void relay.storage.set(BRIEF_KEY, JSON.stringify(rec)).catch(() => {
+    });
+  } catch (e) {
+    if (my !== briefSeq) return;
+    note.textContent = "";
+    const out = $("brief-out");
+    out.hidden = false;
+    out.textContent = "";
+    out.append(chipEl(`the brief didn't land \u2014 ${String(e?.message || e).slice(0, 90)} `, "shelf-empty"));
+    const retry = document.createElement("button");
+    retry.className = "linklike";
+    retry.type = "button";
+    retry.textContent = "retry";
+    retry.onclick = () => void generateBrief();
+    out.lastChild.append(retry);
+  } finally {
+    if (my === briefSeq) {
+      briefBusy = false;
+      reflect();
+    }
+  }
+}
+$("brief-regen").addEventListener("click", () => void generateBrief());
+function renderStarter() {
+  $("brief-sec").hidden = false;
+  $("brief-out").hidden = true;
+  $("brief-regen").hidden = true;
+  const box = $("starter");
+  box.hidden = false;
+  box.textContent = "";
+  $("brief-note").textContent = "empty vault \u2014 three ways to start, seeded from what you own";
+  const brand = contexts.find((c) => (c.kind || "").toLowerCase() === "brand")?.name;
+  const proj = contexts.find((c) => (c.kind || "").toLowerCase() === "project")?.name;
+  const first = (identityName || "").split(/\s+/)[0];
+  const opts = [
+    { label: `${brand || "launch"} plan`, tpl: `# ${brand ? `${brand} launch plan` : "Launch plan"}
+
+- [ ] `, rec: true },
+    { label: "this week", tpl: "# This week\n\n- [ ] " },
+    proj ? { label: `${proj} next steps`, tpl: `# ${proj} \u2014 next steps
+
+- [ ] ` } : { label: first ? `${first}'s inbox` : "inbox", tpl: "# Inbox\n\n- [ ] " }
+  ];
+  for (const o of opts) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "chip" + (o.rec ? " chip-rec" : "");
+    b.textContent = (o.rec ? "\u2605 " : "") + o.label;
+    b.onclick = () => {
+      const c = $("capture");
+      c.value = o.tpl;
+      c.focus();
+      c.selectionStart = c.selectionEnd = c.value.length;
+    };
+    box.append(b);
+  }
 }
 var isProjectKey = (k) => /(^|\/)project-[^/]+\.md$/i.test(k || "");
 function parseProjectCard(note) {
@@ -638,7 +1046,7 @@ function parseProjectCard(note) {
   }
   return { key: note.key, title: note.title, summary, meta, sections };
 }
-function renderProjects(sample) {
+function renderProjects() {
   const box = $("projects");
   const note = $("projects-note");
   box.textContent = "";
@@ -648,11 +1056,10 @@ function renderProjects(sample) {
     const k = (t.section || n.title).toLowerCase();
     openBy.set(k, (openBy.get(k) || 0) + 1);
   }
-  note.textContent = projNotes.length ? `${projNotes.length} project${projNotes.length === 1 ? "" : "s"} \u2014 extracted into your Bank` : sample ? "sample \u2014 this is Switchboard, extracted into itself" : "";
+  note.textContent = sampleActive ? "sample \u2014 this is Switchboard, extracted into itself" : projNotes.length ? `${projNotes.length} project${projNotes.length === 1 ? "" : "s"} \u2014 extracted into your Bank` : "";
   if (!projNotes.length) {
-    box.append(chipEl(sample ? "" : "no projects yet \u2014 run the Bank connector\u2019s extract-project on any repo, or publish one from a wrapp", "shelf-empty"));
-    if (sample) box.lastChild.remove();
-    if (!sample) return;
+    if (!sampleActive) box.append(chipEl("no projects yet \u2014 run the Bank connector\u2019s extract-project on any repo, or publish one from a wrapp", "shelf-empty"));
+    return;
   }
   const URL_RE = /^https?:\/\//i;
   for (const n of projNotes) {
@@ -695,14 +1102,21 @@ function renderProjects(sample) {
       if (road.length > 4) rl.append(Object.assign(document.createElement("div"), { className: "proadmore", textContent: `+${road.length - 4} more` }));
       card.append(rl);
     }
-    if (!sample && relay) {
+    if (!sampleActive && relay) {
       const foot = document.createElement("div");
       foot.className = "pfoot";
       const pub = document.createElement("button");
       pub.className = "linklike";
-      pub.textContent = "publish to library \u2192";
-      pub.title = "share this project as a context every wrapp can borrow";
-      pub.onclick = () => void publishProject(p, pub);
+      pub.type = "button";
+      const already = contexts.some((c) => (c.kind || "").toLowerCase() === "project" && (c.name || "").toLowerCase() === p.title.toLowerCase());
+      if (already) {
+        pub.textContent = "in your library \u2713";
+        pub.disabled = true;
+      } else {
+        pub.textContent = "publish to library \u2192";
+        pub.title = "share this project as a context every wrapp can borrow";
+        pub.onclick = () => void publishProject(p, pub);
+      }
       foot.append(pub);
       card.append(foot);
     }
@@ -716,7 +1130,7 @@ function tag(text) {
   return s;
 }
 async function publishProject(p, btn) {
-  if (!relay) return;
+  if (!relay) return sysline("connect (top right) to publish projects");
   const data = {
     summary: p.summary,
     status: (p.meta.status || [])[0] || "",
@@ -727,11 +1141,13 @@ async function publishProject(p, btn) {
     packages: p.sections.Packages || [],
     wrapps: p.sections.Wrapps || []
   };
+  const id = p.key.replace(/\.md$/, "").replace(/^.*project-/, "");
   btn.disabled = true;
   btn.textContent = "publishing\u2026";
   try {
-    await relay.context.publish({ id: p.key.replace(/\.md$/, "").replace(/^.*project-/, ""), name: p.title, kind: "project", data });
+    await relay.context.publish({ id, name: p.title, kind: "project", data });
     btn.textContent = "in your library \u2713";
+    contexts.push({ id, name: p.title, kind: "project", updatedAt: Date.now() });
     sysline("");
   } catch (e) {
     btn.disabled = false;
@@ -739,11 +1155,126 @@ async function publishProject(p, btn) {
     sysline("couldn't publish \u2014 " + String(e?.message || e).slice(0, 120));
   }
 }
-function renderShelf(sample) {
+var isBrandKey = (k) => /(^|\/)brand-[^/]+\.md$/i.test(k || "");
+var HEX_RE = /`?(#[0-9a-fA-F]{6})`?/;
+function parseSwatch(line) {
+  const hex = (HEX_RE.exec(line) || [])[1];
+  if (!hex) return null;
+  const from = line.replace(HEX_RE, "").replace(/^\s*—\s*/, "").replace(/_\(([^)]*)\)_/, "($1)").trim();
+  return { hex: hex.toLowerCase(), from };
+}
+function renderBrands() {
+  const box = $("brands");
+  const note = $("brands-note");
+  box.textContent = "";
+  const brandNotes = notes.filter((n) => isBrandKey(n.key));
+  note.textContent = sampleActive ? "sample \u2014 nailinit, read off its live storefront" : brandNotes.length ? `${brandNotes.length} brand${brandNotes.length === 1 ? "" : "s"} \u2014 read from the live site` : "";
+  if (!brandNotes.length) {
+    if (!sampleActive) box.append(chipEl("no brands yet \u2014 ask any Claude with the Bank connector to \u201Cadd nailin.it to my bank\u201D", "shelf-empty"));
+    return;
+  }
+  const URL_RE = /^https?:\/\//i;
+  for (const n of brandNotes) {
+    const p = parseProjectCard(n);
+    const card = document.createElement("div");
+    card.className = "projcard";
+    const head = document.createElement("div");
+    head.className = "projhead";
+    head.append(Object.assign(document.createElement("b"), { textContent: p.title }));
+    const category = (p.meta.category || [])[0];
+    if (category) head.append(Object.assign(document.createElement("i"), { className: "pstatus", textContent: category }));
+    card.append(head);
+    if (p.summary) card.append(Object.assign(document.createElement("div"), { className: "psum", textContent: p.summary }));
+    const swatches = (p.sections.Palette || []).map(parseSwatch).filter(Boolean);
+    if (swatches.length) {
+      const row = document.createElement("div");
+      row.className = "pswatches";
+      for (const s of swatches) {
+        const sw = document.createElement("span");
+        sw.className = "pswatch";
+        sw.style.background = s.hex;
+        sw.title = s.from ? `${s.hex} \u2014 from ${s.from}` : s.hex;
+        row.append(sw);
+      }
+      row.append(Object.assign(document.createElement("i"), { className: "pswatchnote", textContent: swatches[0].from ? `read from ${swatches[0].from.replace(/\s*\(.*\)$/, "")}` : "" }));
+      card.append(row);
+    }
+    const metaRow = document.createElement("div");
+    metaRow.className = "pmeta";
+    const cat = (p.meta.catalogue || [])[0];
+    if (cat) metaRow.append(tag(cat));
+    for (const [k, vals] of Object.entries(p.meta)) {
+      for (const v of vals) if (URL_RE.test(v)) {
+        const a = document.createElement("a");
+        a.className = "plink";
+        a.href = v;
+        a.target = "_blank";
+        a.rel = "noopener";
+        a.textContent = k;
+        metaRow.append(a);
+      }
+    }
+    if (metaRow.children.length) card.append(metaRow);
+    const prods = p.sections.Products || [];
+    if (prods.length) {
+      const rl = document.createElement("div");
+      rl.className = "proad";
+      rl.append(Object.assign(document.createElement("span"), { className: "proadk", textContent: "products" }));
+      for (const item of prods.slice(0, 4)) rl.append(Object.assign(document.createElement("div"), { className: "proaditem", textContent: item }));
+      if (prods.length > 4) rl.append(Object.assign(document.createElement("div"), { className: "proadmore", textContent: `+${prods.length - 4} more` }));
+      card.append(rl);
+    }
+    if (!sampleActive && relay) {
+      const foot = document.createElement("div");
+      foot.className = "pfoot";
+      const pub = document.createElement("button");
+      pub.className = "linklike";
+      pub.type = "button";
+      const already = contexts.some((c) => (c.kind || "").toLowerCase() === "brand" && (c.name || "").toLowerCase() === p.title.toLowerCase());
+      if (already) {
+        pub.textContent = "in your library \u2713";
+        pub.disabled = true;
+      } else {
+        pub.textContent = "publish to library \u2192";
+        pub.title = "share this brand as a context every wrapp can borrow";
+        pub.onclick = () => void publishBrand(p, swatches, pub);
+      }
+      foot.append(pub);
+      card.append(foot);
+    }
+    box.append(card);
+  }
+}
+async function publishBrand(p, swatches, btn) {
+  if (!relay) return sysline("connect (top right) to publish brands");
+  const site = Object.values(p.meta).flat().find((v) => /^https?:\/\//i.test(v)) || "";
+  const data = {
+    positioning: p.summary,
+    palette: swatches.map((s) => s.hex),
+    paletteRich: swatches.map((s) => ({ hex: s.hex, name: s.from })),
+    products: (p.sections.Products || []).map((b) => b.split(/\s+—\s+/)[0].trim()).filter(Boolean),
+    ...(p.meta.category || [])[0] ? { category: (p.meta.category || [])[0] } : {},
+    ...site ? { domain: site.replace(/^https?:\/\//, "").replace(/\/$/, "") } : {}
+  };
+  const id = p.key.replace(/\.md$/, "").replace(/^.*brand-/, "");
+  btn.disabled = true;
+  btn.textContent = "publishing\u2026";
+  try {
+    await relay.context.publish({ id, name: p.title, kind: "brand", data });
+    btn.textContent = "in your library \u2713";
+    contexts.push({ id, name: p.title, kind: "brand", updatedAt: Date.now() });
+    sysline("");
+  } catch (e) {
+    btn.disabled = false;
+    btn.textContent = "publish to library \u2192";
+    sysline("couldn't publish \u2014 " + String(e?.message || e).slice(0, 120));
+  }
+}
+function renderShelf() {
   const box = $("shelf");
   box.textContent = "";
-  if (sample || !contexts.length) {
-    box.append(chipEl(sample ? "your brands + personal card appear here on connect" : "nothing in the library yet \u2014 build a brand in brandbrain, or add your details in the panel", "shelf-empty"));
+  if (sampleActive || !contexts.length) {
+    box.append(chipEl(sampleActive ? "your brands + personal card appear here on connect" : "nothing in the library yet \u2014 build a brand in brandbrain, or add your details in the panel", "shelf-empty"));
     return;
   }
   const KIND_LABEL = { brand: "brand", personal: "you", csv: "live data", gsheet: "live data" };
@@ -771,7 +1302,7 @@ function chipEl(text, cls) {
   return d;
 }
 var DUE_RE = /^(.*?)\s+—\s+by\s+(.+)$/;
-function renderBoard(sample) {
+function renderBoard() {
   const box = $("board");
   box.textContent = "";
   const groups = /* @__PURE__ */ new Map();
@@ -785,14 +1316,15 @@ function renderBoard(sample) {
     totalOpen += g.open.length;
     totalDone += g.done.length;
   }
-  $("tasks-count").textContent = totalOpen || totalDone ? `${totalOpen} open${totalDone ? ` \xB7 ${totalDone} done` : ""}` : sample ? "sample board" : "all clear";
+  $("tasks-count").textContent = totalOpen || totalDone ? `${totalOpen} open${totalDone ? ` \xB7 ${totalDone} done` : ""}` : sampleActive ? "sample board" : "all clear";
   populateLists([...groups.keys()]);
   $("show-done").hidden = !totalDone;
   $("show-done").textContent = showDone ? "hide done" : `show done${totalDone ? ` (${totalDone})` : ""}`;
   if (!groups.size) {
-    box.append(chipEl(sample ? "your tasks land here as list cards \u2014 connect to start" : "no tasks yet \u2014 add one above, pull from your channels, or send them in from any Claude thread", "shelf-empty"));
+    box.append(chipEl(sampleActive ? "your tasks land here as list cards \u2014 connect to start" : "no tasks yet \u2014 add one above, pull from your channels, or send them in from any Claude thread", "shelf-empty"));
     return;
   }
+  const isRec = (t) => !t.done && recommendedText && normText(t.text) === recommendedText;
   const order = [...groups.entries()].sort((a, b) => b[1].open.length - a[1].open.length);
   for (const [list, g] of order) {
     if (!g.open.length && !(showDone && g.done.length)) continue;
@@ -803,23 +1335,26 @@ function renderBoard(sample) {
     head.append(Object.assign(document.createElement("b"), { textContent: list }));
     head.append(Object.assign(document.createElement("i"), { textContent: g.open.length ? `${g.open.length} open` : "done" }));
     card.append(head);
-    const rows = g.open.concat(showDone ? g.done : []);
-    for (const { n, t } of rows) card.append(taskRow(n, t, sample));
+    const open = g.open.slice().sort((a, b) => (isRec(b.t) ? 1 : 0) - (isRec(a.t) ? 1 : 0));
+    const rows = open.concat(showDone ? g.done : []);
+    for (const { n, t } of rows) card.append(taskRow(n, t, isRec(t)));
     box.append(card);
   }
 }
-function taskRow(n, t, sample) {
+function taskRow(n, t, rec) {
   const row = document.createElement("label");
   row.className = "trow" + (t.done ? " done" : "");
   const cb = document.createElement("input");
   cb.type = "checkbox";
   cb.checked = t.done;
-  cb.disabled = sample || !relay;
-  cb.onchange = () => void toggleTask(n, t);
-  const dm = DUE_RE.exec(t.text);
+  cb.disabled = sampleActive || !relay;
+  cb.onchange = () => void toggleTask(n, t, cb);
+  const clean = t.text.replace(/\s+@[a-z][a-z0-9-]{0,47}\s*$/i, "");
+  const dm = DUE_RE.exec(clean);
   const span = document.createElement("span");
-  span.textContent = dm ? dm[1] : t.text;
+  span.textContent = dm ? dm[1] : clean;
   row.append(cb, span);
+  if (rec) row.append(Object.assign(document.createElement("span"), { className: "recbadge", textContent: "\u2605 do this first" }));
   if (dm && !t.done) row.append(Object.assign(document.createElement("span"), { className: "due", textContent: dm[2] }));
   return row;
 }
@@ -832,7 +1367,7 @@ function populateLists(lists) {
   sel.append(new Option("\uFF0B new list\u2026", "__new__"));
 }
 var escapeRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-var normText = (s) => String(s || "").toLowerCase().replace(/\s+—\s+by\s+.*$/i, "").replace(/\s+/g, " ").trim();
+var normText = (s) => String(s || "").toLowerCase().replace(/\s+@[a-z][a-z0-9-]{0,47}\s*$/i, "").replace(/\s+—\s+by\s+.*$/i, "").replace(/\s+/g, " ").trim();
 function appendTask(existing, text, list) {
   const clean = text.trim();
   if (!clean) return null;
@@ -880,34 +1415,105 @@ async function addTask() {
     $("task-add").disabled = !relay;
   }
 }
-async function toggleTask(note, task) {
+async function toggleTask(note, task, cb) {
+  if (!relay) {
+    cb.checked = task.done;
+    return sysline("connect (top right) to update tasks");
+  }
   const lines = note.body.split("\n");
   lines[task.line] = task.done ? lines[task.line].replace(/- \[[xX]\]/, "- [ ]") : lines[task.line].replace("- [ ]", "- [x]");
   try {
     await relay.storage.set(note.key, lines.join("\n"));
     await boot();
   } catch (e) {
+    cb.checked = task.done;
     sysline("couldn't update that \u2014 " + String(e?.message || e).slice(0, 100));
   }
 }
-function renderNotes(sample) {
+function renderNotes() {
   const box = $("notes");
   box.textContent = "";
-  $("brain-note").textContent = sample ? "sample brain \u2014 connect to start yours" : filterLink ? `filtered by [[${filterLink}]] \u2014 click the chip again to clear` : `${notes.length} note${notes.length === 1 ? "" : "s"}, newest first`;
-  const shown = notes.filter((n) => !isProjectKey(n.key)).filter((n) => !filterLink || n.links.some((l) => l.toLowerCase() === filterLink.toLowerCase()) || n.title.toLowerCase() === filterLink.toLowerCase()).slice().reverse();
+  $("brain-note").textContent = sampleActive ? "sample brain \u2014 connect to start yours" : filterLink ? `filtered by [[${filterLink}]] \u2014 click the chip again to clear` : `${notes.length} note${notes.length === 1 ? "" : "s"}, newest first`;
+  const shown = notes.filter((n) => !isProjectKey(n.key) && !isBrandKey(n.key)).filter((n) => !filterLink || n.links.some((l) => l.toLowerCase() === filterLink.toLowerCase()) || n.title.toLowerCase() === filterLink.toLowerCase()).slice().reverse();
   if (!shown.length) {
-    box.append(chipEl(filterLink ? "nothing links here yet" : "empty brain \u2014 bank the first note above", "shelf-empty"));
+    box.append(chipEl(filterLink ? "nothing links here yet" : "empty brain \u2014 bank the first note above, or pick a starter at the top", "shelf-empty"));
     return;
   }
   for (const n of shown) {
     const card = document.createElement("div");
     card.className = "note";
-    const h = document.createElement("div");
+    const h = document.createElement("button");
     h.className = "nt";
+    h.type = "button";
     h.textContent = n.title;
+    const isOpen = expandedNotes.has(n.key);
+    h.title = isOpen ? "collapse" : "read the whole note";
+    h.onclick = () => {
+      if (expandedNotes.has(n.key)) {
+        expandedNotes.delete(n.key);
+        if (editingKey === n.key) editingKey = null;
+      } else expandedNotes.add(n.key);
+      renderAll();
+    };
     card.append(h);
-    const snippet = n.body.split("\n").filter((l) => l.trim() && !l.startsWith("# ")).slice(0, 3).join(" \xB7 ").slice(0, 220);
-    if (snippet) card.append(Object.assign(document.createElement("div"), { className: "nb", textContent: snippet }));
+    if (isOpen && editingKey === n.key) {
+      const ta = document.createElement("textarea");
+      ta.className = "nedit";
+      ta.value = n.body;
+      ta.spellcheck = false;
+      const row = document.createElement("div");
+      row.className = "row";
+      const save = document.createElement("button");
+      save.className = "btn btn-primary";
+      save.type = "button";
+      save.textContent = "Save";
+      const cancel = document.createElement("button");
+      cancel.className = "btn";
+      cancel.type = "button";
+      cancel.textContent = "Cancel";
+      save.onclick = async () => {
+        if (!relay) return sysline("connect (top right) to edit notes");
+        const v = ta.value.trim();
+        if (!v) return;
+        save.disabled = true;
+        try {
+          await relay.storage.set(n.key, v);
+          editingKey = null;
+          await boot();
+        } catch (e) {
+          save.disabled = false;
+          sysline("couldn't save \u2014 " + String(e?.message || e).slice(0, 100));
+        }
+      };
+      cancel.onclick = () => {
+        editingKey = null;
+        renderAll();
+      };
+      row.append(save, cancel);
+      card.append(ta, row);
+    } else if (isOpen) {
+      const pre = document.createElement("pre");
+      pre.className = "nfull";
+      pre.textContent = n.body;
+      card.append(pre);
+      if (!sampleActive && relay) {
+        const er = document.createElement("div");
+        er.className = "row";
+        const eb = document.createElement("button");
+        eb.className = "linklike";
+        eb.type = "button";
+        eb.textContent = "edit";
+        eb.onclick = () => {
+          editingKey = n.key;
+          renderAll();
+        };
+        er.append(eb);
+        card.append(er);
+      }
+    } else {
+      const snippet = n.body.split("\n").filter((l) => l.trim() && !l.startsWith("# ")).slice(0, 3).join(" \xB7 ").slice(0, 220);
+      if (snippet) card.append(Object.assign(document.createElement("div"), { className: "nb", textContent: snippet }));
+    }
     if (n.links.length || n.backlinks.length) {
       const lr = document.createElement("div");
       lr.className = "nlinks";
@@ -917,22 +1523,41 @@ function renderNotes(sample) {
         b.textContent = `[[${l}]]`;
         b.onclick = () => {
           filterLink = filterLink?.toLowerCase() === l.toLowerCase() ? null : l;
-          renderAll(sample);
+          renderAll();
         };
         lr.append(b);
       }
       if (n.backlinks.length) lr.append(Object.assign(document.createElement("span"), { className: "backl", textContent: `\u2190 ${n.backlinks.join(", ")}` }));
       card.append(lr);
     }
-    if (!sample && relay) {
+    if (!sampleActive && relay) {
       const del = document.createElement("button");
       del.className = "ndel";
+      del.type = "button";
       del.textContent = "forget";
       del.onclick = async () => {
-        if (confirm(`Forget \u201C${n.title}\u201D? The .md file is deleted.`)) {
-          await relay.storage.delete(n.key).catch(() => {
-          });
+        if (!relay) return sysline("connect (top right) to manage notes");
+        if (!del.dataset.armed) {
+          del.dataset.armed = "1";
+          del.classList.add("armed");
+          del.textContent = "really forget?";
+          setTimeout(() => {
+            if (del.isConnected && del.dataset.armed) {
+              delete del.dataset.armed;
+              del.classList.remove("armed");
+              del.textContent = "forget";
+            }
+          }, 3e3);
+          return;
+        }
+        del.disabled = true;
+        try {
+          await relay.storage.delete(n.key);
+          expandedNotes.delete(n.key);
           await boot();
+        } catch (e) {
+          del.disabled = false;
+          sysline("couldn't forget that \u2014 " + String(e?.message || e).slice(0, 100));
         }
       };
       card.append(del);
@@ -958,37 +1583,28 @@ $("ask-in").addEventListener("keydown", (e) => {
 });
 async function ask() {
   const q = $("ask-in").value.trim();
-  if (!q || !relay || asking) return;
+  if (!q || !relay || asking || sampleActive) return;
   const my = ++askSeq;
   asking = true;
   reflect();
   const out = $("ask-out");
   out.hidden = false;
   out.textContent = "";
-  let corpus = "";
-  for (const n of notes) {
-    if (corpus.length > 24e3) {
-      corpus += "\n[...more notes truncated]";
-      break;
-    }
-    corpus += `
---- ${n.title} (${n.key}) ---
-${n.body}
-`;
-  }
   const shelfNames = contexts.map((c) => `${c.name} (${c.kind || "context"})`).join(", ");
-  const prompt2 = [
+  const prompt = [
     "You are the user's context bank \u2014 answer from THEIR notes below, plus the names of what's in their library. Cite note titles when you draw on them. If the notes don't cover it, say so plainly. Be concise and direct; second person.",
     shelfNames ? `LIBRARY (names only): ${shelfNames}` : "",
-    `NOTES:${corpus || "\n(none yet)"}`,
+    `NOTES:${buildCorpus() || "\n(none yet)"}`,
     `QUESTION: ${q}`
   ].filter(Boolean).join("\n\n");
   try {
-    for await (const d of relay.stream({ prompt: prompt2 })) {
+    for await (const d of relay.stream({ prompt })) {
       if (my !== askSeq) return;
       if (d.type === "text") out.textContent += d.text;
       else if (d.type === "error") throw new Error(d.error?.message || "stream error");
     }
+    if (my === askSeq) void relay.storage.set(ASK_LAST_KEY, JSON.stringify({ q, text: out.textContent, at: Date.now() })).catch(() => {
+    });
   } catch (e) {
     out.textContent += `
 [the brain went quiet \u2014 ${String(e?.message || e).slice(0, 100)}]`;
@@ -999,6 +1615,23 @@ ${n.body}
     }
   }
 }
+var askRestored = false;
+function restoreAsk() {
+  if (askRestored || !relay) return;
+  askRestored = true;
+  relay.storage.get(ASK_LAST_KEY).then((raw) => {
+    if (!raw || asking || !$("ask-out").hidden) return;
+    try {
+      const v = JSON.parse(raw);
+      if (!v?.text) return;
+      $("ask-out").hidden = false;
+      $("ask-out").textContent = v.text;
+      if (!$("ask-in").value) $("ask-in").value = v.q || "";
+    } catch {
+    }
+  }).catch(() => {
+  });
+}
 $("task-add").addEventListener("click", addTask);
 $("task-in").addEventListener("keydown", (e) => {
   if (e.key === "Enter") addTask();
@@ -1006,10 +1639,38 @@ $("task-in").addEventListener("keydown", (e) => {
 $("task-list").addEventListener("change", (e) => {
   const v = e.target.value;
   if (v === "__new__") {
-    const name = (prompt("New list name:", "") || "").trim();
-    selectedList = name || "Inbox";
-    renderAll();
+    $("task-list").hidden = true;
+    const inp = $("task-newlist");
+    inp.hidden = false;
+    inp.value = "";
+    inp.focus();
   } else selectedList = v;
+});
+function commitNewList() {
+  const inp = $("task-newlist");
+  const name = inp.value.trim();
+  inp.hidden = true;
+  $("task-list").hidden = false;
+  if (name) selectedList = name;
+  renderAll();
+}
+function cancelNewList() {
+  const inp = $("task-newlist");
+  inp.hidden = true;
+  inp.value = "";
+  $("task-list").hidden = false;
+  renderAll();
+}
+$("task-newlist").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    commitNewList();
+  } else if (e.key === "Escape") cancelNewList();
+});
+$("task-newlist").addEventListener("blur", () => {
+  const inp = $("task-newlist");
+  if (inp.hidden) return;
+  inp.value.trim() ? commitNewList() : cancelNewList();
 });
 $("show-done").addEventListener("click", () => {
   showDone = !showDone;
@@ -1045,7 +1706,8 @@ ${text.slice(0, 4e3)}
 async function discoverChannels(myRun) {
   try {
     const c = JSON.parse(localStorage.getItem(PREFIX_CACHE) || "null");
-    if (c) return c;
+    const fresh = c && c.map && typeof c.at === "number" && Date.now() - c.at < 24 * 3600 * 1e3 && CHANNELS.every((ch) => c.map[ch.key]);
+    if (fresh) return c.map;
   } catch {
   }
   const spec = CHANNELS.map((c) => `"${c.key}" (tools like ${c.tools})`).join("; ");
@@ -1068,7 +1730,7 @@ async function discoverChannels(myRun) {
   }
   obj = obj || {};
   try {
-    localStorage.setItem(PREFIX_CACHE, JSON.stringify(obj));
+    localStorage.setItem(PREFIX_CACHE, JSON.stringify({ at: Date.now(), map: obj }));
   } catch {
   }
   return obj;
@@ -1096,7 +1758,12 @@ function parseTodoJson(text) {
     return null;
   }
   if (!Array.isArray(arr)) return null;
-  return arr.map((x) => ({ text: String(x?.text ?? "").trim(), source: String(x?.source ?? "").trim() })).filter((x) => x.text);
+  return arr.map((x) => {
+    let text2 = String(x?.text ?? "").trim();
+    const due = String(x?.due ?? "").trim();
+    if (text2 && due && !DUE_RE.test(text2)) text2 = `${text2} \u2014 by ${due}`;
+    return { text: text2, source: String(x?.source ?? "").trim() };
+  }).filter((x) => x.text);
 }
 function buildSyncedNote(existingBody, items) {
   const state = /* @__PURE__ */ new Map();
@@ -1127,6 +1794,47 @@ _synced ${stamp} \xB7 ${[...groups.keys()].join(" \xB7 ") || "nothing open"}_
 `;
   }
   return md;
+}
+var autoSyncTried = false;
+async function maybeAutoSync() {
+  if (!relay || syncing || sampleActive || autoSyncTried) return;
+  const projs = contexts.filter((c) => (c.kind || "").toLowerCase() === "project");
+  if (!projs.length) return;
+  const stamp = await relay.storage.get(SYNC_STAMP_KEY).catch(() => null);
+  if (stamp === today() || syncing) return;
+  autoSyncTried = true;
+  const myRun = ++syncSeq;
+  setSync(true, "daily pull \u2014 extracting open to-dos from your projects\u2026");
+  try {
+    const projectText = await gatherProjects(myRun);
+    if (myRun !== syncSeq) return;
+    if (!projectText) {
+      setSync(false, "");
+      return;
+    }
+    let text = "";
+    for await (const d of relay.stream({ prompt: buildSyncPrompt([], projectText) })) {
+      if (myRun !== syncSeq) return;
+      if (d.type === "text") text += d.text;
+      else if (d.type === "error") throw new Error(d.error?.message || "stream error");
+    }
+    if (myRun !== syncSeq) return;
+    const items = parseTodoJson(text);
+    if (!items) {
+      setSync(false, "");
+      return;
+    }
+    const existing = await relay.storage.get(SYNC_KEY).catch(() => null);
+    await relay.storage.set(SYNC_KEY, buildSyncedNote(existing, items));
+    await relay.storage.set(SYNC_STAMP_KEY, today()).catch(() => {
+    });
+    setSync(false, "\u2713 daily pull \u2014 your project to-dos are on the board");
+    await boot();
+  } catch {
+    if (myRun === syncSeq) setSync(false, "");
+  } finally {
+    if (myRun === syncSeq) setSync(false);
+  }
 }
 async function syncTasks() {
   if (!relay || syncing) return;
@@ -1170,6 +1878,8 @@ async function syncTasks() {
     const before = notes.find((n) => n.key === SYNC_KEY)?.tasks.length ?? 0;
     const existing = await relay.storage.get(SYNC_KEY).catch(() => null);
     await relay.storage.set(SYNC_KEY, buildSyncedNote(existing, items));
+    await relay.storage.set(SYNC_STAMP_KEY, today()).catch(() => {
+    });
     await boot();
     const after = notes.find((n) => n.key === SYNC_KEY)?.tasks.length ?? 0;
     const added = Math.max(0, after - before);
@@ -1186,4 +1896,18 @@ async function syncTasks() {
     if (myRun === syncSeq) setSync(false);
   }
 }
+renderSample();
+reflect();
+(async () => {
+  const r = await whenRelayReady(2e3, { installUrl: INSTALL_URL });
+  if (r && "connect" in r) {
+    const grant = await r.permissions().catch(() => null);
+    if (grant) {
+      relay = r;
+      enterVault();
+      return;
+    }
+  } else if (r && r.installed === false) notInstalled = true;
+  reflect();
+})();
 //# sourceMappingURL=bank.js.map
