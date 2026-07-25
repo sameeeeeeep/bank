@@ -1,6 +1,12 @@
 // ../../packages/protocol/dist/version.js
 var PROVIDER_GLOBAL = "claude";
 
+// ../../packages/protocol/dist/storage.js
+var STORAGE_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+function isValidStorageKey(key) {
+  return typeof key === "string" && STORAGE_KEY_RE.test(key);
+}
+
 // ../../packages/protocol/dist/errors.js
 var BYOPErrorCode = {
   /** User rejected the connect/consent request. (≈ 4001) */
@@ -31,6 +37,7 @@ function rungFromError(e) {
   return e?.data?.reason === "unpaired" ? { kind: "unpaired" } : { kind: "unreachable" };
 }
 var CHROME_STORE_URL = "https://chromewebstore.google.com/detail/injmjolmnekmahlnackakiamjepegagb";
+var RELAY_DMG_URL = "https://github.com/sameeeeeeep/switchboard/releases/latest/download/Relay.dmg";
 var STYLE = `
 :host { all: initial; }
 * { box-sizing: border-box; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; }
@@ -145,7 +152,7 @@ function mountConnect(target, opts = {}) {
     if (destroyed || my !== seq)
       return;
     if (h && !h.reachable) {
-      state = { kind: "unreachable" };
+      state = { kind: "unreachable", appMissing: h.installedHere === false };
       emitTransition(false);
       return render();
     }
@@ -270,13 +277,14 @@ function mountConnect(target, opts = {}) {
       wrap2.append(b);
       if (menuOpen) {
         const menu = el("div", "menu");
-        const store = el("button", "item", "Add to Chrome \u2197");
+        menu.append(el("div", "body", "Two parts: the Chrome extension, then Relay for Mac."));
+        const store = el("button", "item", "1 \xB7 Add to Chrome \u2197");
         store.onclick = () => {
           menuOpen = false;
           render();
           window.open(CHROME_STORE_URL, "_blank", "noopener");
         };
-        const guide = el("button", "item", "Full setup guide \u2197");
+        const guide = el("button", "item", "2 \xB7 Get Relay for Mac \u2197");
         guide.onclick = () => {
           menuOpen = false;
           render();
@@ -289,9 +297,10 @@ function mountConnect(target, opts = {}) {
       return;
     }
     if (state.kind === "unreachable") {
+      const appMissing = state.appMissing === true;
       const wrap2 = el("div", "wrap");
       const b = el("button", "btn get");
-      b.append(el("span", "glyph"), el("span", void 0, "Your sidekick is asleep"), el("span", "dot"), el("span", "caret", "\u25BE"));
+      b.append(el("span", "glyph"), el("span", void 0, appMissing ? "Get Relay for Mac" : "Your sidekick is asleep"), el("span", appMissing ? "arr" : "dot", appMissing ? "\u2197" : void 0), ...appMissing ? [] : [el("span", "caret", "\u25BE")]);
       b.onclick = (e) => {
         e.stopPropagation();
         menuOpen = !menuOpen;
@@ -300,14 +309,25 @@ function mountConnect(target, opts = {}) {
       wrap2.append(b);
       if (menuOpen) {
         const menu = el("div", "menu");
-        menu.append(el("div", "body", "Open the Relay menubar app to wake it."));
-        const retry = el("button", "item", "Retry");
-        retry.onclick = () => {
-          menuOpen = false;
-          render();
-          void refresh();
-        };
-        menu.append(retry, el("div", "sep"));
+        if (appMissing) {
+          menu.append(el("div", "body", "Extension \u2713 \u2014 now the other half: Relay, the Mac app that holds your Claude."));
+          const dl = el("button", "item", "Download Relay.dmg \u2197");
+          dl.onclick = () => {
+            menuOpen = false;
+            render();
+            window.open(RELAY_DMG_URL, "_blank", "noopener");
+          };
+          menu.append(dl, el("div", "sep"));
+        } else {
+          menu.append(el("div", "body", "Open the Relay menubar app to wake it."));
+          const retry = el("button", "item", "Retry");
+          retry.onclick = () => {
+            menuOpen = false;
+            render();
+            void refresh();
+          };
+          menu.append(retry, el("div", "sep"));
+        }
         const setup = el("button", "item", "New here? Full setup \u2197");
         setup.onclick = () => {
           menuOpen = false;
@@ -409,6 +429,16 @@ function mountConnect(target, opts = {}) {
 }
 
 // ../../packages/sdk/dist/index.js
+var warnedStorageKeys = /* @__PURE__ */ new Set();
+function warnBadStorageKey(key) {
+  if (isValidStorageKey(key) || warnedStorageKeys.has(key))
+    return;
+  warnedStorageKeys.add(key);
+  const suggestion = String(key).replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[^A-Za-z0-9]+/, "") || "key";
+  console.warn(`[relay.storage] invalid key ${JSON.stringify(key)} \u2014 this write/read WILL be rejected by the daemon and silently do nothing.
+  Keys map 1:1 to files (<key>.json) in this origin's folder, so they must match ${STORAGE_KEY_RE}.
+  ":" is not allowed (illegal on NTFS; "a:b" is Alternate Data Stream syntax on Windows). Try ${JSON.stringify(suggestion)}.`);
+}
 var Relay = class {
   provider;
   constructor(provider) {
@@ -511,14 +541,23 @@ var Relay = class {
    */
   get storage() {
     const req = (params) => this.provider.request({ method: "claude_storage", params });
+    const k = (key) => {
+      warnBadStorageKey(key);
+      return key;
+    };
     return {
-      get: (key) => req({ op: "get", key }).then((r) => r.value ?? null),
-      set: (key, value) => req({ op: "set", key, value }).then(() => void 0),
-      delete: (key) => req({ op: "delete", key }).then((r) => r.ok),
+      get: (key) => req({ op: "get", key: k(key) }).then((r) => r.value ?? null),
+      set: (key, value) => req({ op: "set", key: k(key), value }).then(() => void 0),
+      delete: (key) => req({ op: "delete", key: k(key) }).then((r) => r.ok),
       list: () => req({ op: "list" }).then((r) => r.keys ?? []),
       info: () => req({ op: "info" }).then((r) => r.info),
       /** Point this app's store at a real folder (triggers a path-consent click). */
-      bind: (path) => req({ op: "bind", path }).then((r) => r.info)
+      bind: (path) => req({ op: "bind", path }).then((r) => r.info),
+      /** Open a NATIVE folder chooser on the daemon's machine (macOS today). The user picking a
+       *  folder in an OS dialog that names this origin IS the path consent, so a successful pick
+       *  comes back already bound. Resolves undefined on cancel or when no native picker exists —
+       *  keep a typed-path `bind` as the fallback UI. */
+      pick: (reason) => req({ op: "pick", reason }).then((r) => r.info).catch(() => void 0)
     };
   }
   /**
@@ -570,6 +609,22 @@ function whenRelayReady(timeoutMs = 3e3, opts) {
   });
 }
 
+// src/kit/storekey.js
+function migrateLocalKey(oldKey, newKey) {
+  if (oldKey === newKey) return;
+  try {
+    if (localStorage.getItem(newKey) !== null) {
+      localStorage.removeItem(oldKey);
+      return;
+    }
+    const old = localStorage.getItem(oldKey);
+    if (old === null) return;
+    localStorage.setItem(newKey, old);
+    localStorage.removeItem(oldKey);
+  } catch {
+  }
+}
+
 // src/bank.js
 var $ = (id) => document.getElementById(id);
 var INSTALL_URL = "https://thelastprompt.ai/switchboard/";
@@ -591,13 +646,14 @@ var sampleActive = false;
 var expandedNotes = /* @__PURE__ */ new Set();
 var editingKey = null;
 var TASKS_KEY = "tasks.md";
-var BRIEF_KEY = "brief.json";
-var ASK_LAST_KEY = "ask-last.json";
+var BRIEF_KEY = "brief";
+var ASK_LAST_KEY = "ask-last";
 var SYNC_STAMP_KEY = "sync-stamp";
 var today = () => (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
 var SYNC_KEY = "n-synced-todos.md";
 var SYNC_TITLE = "Synced to-dos";
-var PREFIX_CACHE = "bank:channel-prefixes";
+var PREFIX_CACHE = "bank-channel-prefixes";
+migrateLocalKey("bank:channel-prefixes", PREFIX_CACHE);
 var CHANNELS = [
   { key: "gmail", label: "Gmail", tools: "search_threads, get_thread, list_labels", what: "unresolved threads that need a reply or an action FROM you \u2014 skip newsletters, receipts, notifications" },
   { key: "whatsapp", label: "WhatsApp", tools: "chat / message reading tools", what: "messages where someone is asking you to do something or owes you a follow-up" },
@@ -696,6 +752,19 @@ function subscribeLive() {
   } catch {
   }
 }
+async function migrateJsonRecords(keys) {
+  for (const [oldKey, newKey] of [["brief.json", BRIEF_KEY], ["ask-last.json", ASK_LAST_KEY]]) {
+    if (!keys.includes(oldKey)) continue;
+    try {
+      if (!await relay.storage.get(newKey).catch(() => null)) {
+        const old = await relay.storage.get(oldKey);
+        if (old) await relay.storage.set(newKey, old);
+      }
+      await relay.storage.delete(oldKey);
+    } catch {
+    }
+  }
+}
 var bootP = null;
 function boot() {
   if (bootP) return bootP;
@@ -718,6 +787,7 @@ async function doBoot() {
     ]);
     contexts = metas || [];
     identityName = who?.name || identityName;
+    void migrateJsonRecords(keys || []);
     const mdKeys = (keys || []).filter((k) => k.endsWith(".md"));
     const bodies = await Promise.all(mdKeys.map((k) => relay.storage.get(k).catch(() => null)));
     sampleActive = false;
